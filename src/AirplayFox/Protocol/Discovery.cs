@@ -5,6 +5,11 @@ namespace AirplayFox.Protocol;
 
 public sealed record AirplayDevice(string Name, string Host, int Port, IPAddress Address)
 {
+    /// <summary>The speaker can't do AirPlay 2, so use the original protocol (see <see cref="AirPlay1"/>).</summary>
+    public bool IsAirPlay1 { get; init; }
+    /// <summary>AirPlay 1 only: the speaker accepts RSA/AES-encrypted audio.</summary>
+    public bool SupportsRsa { get; init; }
+
     // Used as a stable dictionary key / tray menu identity.
     public string Id => $"{Name}|{Address}|{Port}";
 }
@@ -20,6 +25,7 @@ public sealed class Discovery : IDisposable
     private readonly MulticastService _mdns = new();
     private readonly ServiceDiscovery _sd;
     private readonly Dictionary<string, AirplayDevice> _found = new();
+    private readonly Dictionary<string, string[]> _txt = new(StringComparer.OrdinalIgnoreCase); // by instance name; guarded by _found
     private readonly System.Threading.Timer _requery;
 
     public event Action<AirplayDevice>? DeviceFound;
@@ -61,6 +67,23 @@ public sealed class Discovery : IDisposable
         // selecting one would tear down a working session to "connect" to
         // a service that was never a RAOP endpoint at all.
         const string suffix = "." + ServiceType + ".local";
+        foreach (var txt in records.OfType<TXTRecord>())
+        {
+            var name = txt.Name.ToString().TrimEnd('.');
+            if (!name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)) continue;
+
+            // ft/features, sf, pw, et, cn, vs and am say which pairing, encryption and codecs the speaker supports.
+            // We re-query every 10 s, so only log a record when it is new or has changed.
+            var strings = txt.Strings.ToArray();
+            bool changed;
+            lock (_found)
+            {
+                changed = !_txt.TryGetValue(name, out var known) || !known.SequenceEqual(strings);
+                _txt[name] = strings;
+            }
+            if (changed) Log.Debug($"mdns TXT {name}: {string.Join(" ", strings)}");
+        }
+
         foreach (var srv in records.OfType<SRVRecord>())
         {
             if (!srv.Name.ToString().TrimEnd('.').EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
@@ -73,9 +96,18 @@ public sealed class Discovery : IDisposable
             if (addr is null) continue;
 
             var display = DisplayName(srv.Name.ToString());
-            var device = new AirplayDevice(display, srv.Target.ToString().TrimEnd('.'), srv.Port, addr);
-
-            lock (_found) { _found[device.Id] = device; }
+            AirplayDevice device;
+            lock (_found)
+            {
+                // No TXT record yet: assume AirPlay 2. A later answer that includes it replaces this entry.
+                _txt.TryGetValue(srv.Name.ToString().TrimEnd('.'), out var strings);
+                device = new AirplayDevice(display, srv.Target.ToString().TrimEnd('.'), srv.Port, addr)
+                {
+                    IsAirPlay1 = strings != null && AirPlay1.IsAirPlay1Only(strings),
+                    SupportsRsa = strings != null && AirPlay1.SupportsRsa(strings),
+                };
+                _found[device.Id] = device;
+            }
             DeviceFound?.Invoke(device);
         }
     }

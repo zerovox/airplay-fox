@@ -19,7 +19,7 @@ static class Program
     }
 
     /// <summary>Headless run for testing: AirplayFox.exe --cli [--device Bedroom] [--latency auto|SECONDS e.g. 0.25]
-    /// [--seconds 30] [--dump sent.wav]  (--dump records exactly the audio sent, for glitch analysis).</summary>
+    /// [--seconds 30] [--volume 33] [--dump sent.wav]  (--dump records exactly the audio sent, for glitch analysis).</summary>
     static async Task<int> Cli(string[] args)
     {
         Log.Echo = true;
@@ -29,6 +29,8 @@ static class Program
         var lat = Arg("--latency") ?? "auto";
         if (double.TryParse(lat, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var sec))
             settings.FixedLatencyMs = (int)Math.Round(sec * 1000);
+        if (double.TryParse(Arg("--volume"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var vol))
+            settings.VolumePercent = Math.Clamp(vol, 0, 100);
         var name = Arg("--device") ?? "Bedroom";
         var seconds = int.Parse(Arg("--seconds") ?? "30");
         var dump = Arg("--dump");

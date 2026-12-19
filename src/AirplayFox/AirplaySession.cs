@@ -9,7 +9,7 @@ namespace AirplayFox;
 public sealed record SessionOptions(int LatencyMs, double? InitialVolumePercent = 33.0, bool KeepAlive = true);
 
 /// <summary>
-/// One AirPlay 2 / RAOP session to one speaker: connect, HAP transient pairing, RTSP SETUP/RECORD, keep-alive.
+/// One AirPlay / RAOP session to one speaker: connect, HAP transient pairing (AirPlay 2 only), RTSP SETUP/RECORD, keep-alive.
 /// Wire behaviour mirrors pyatv (and was validated against a HomePod); only the lifecycle is new: a
 /// <see cref="Died"/> event so a supervisor can reconnect, and serialised RTSP so UI volume changes can't
 /// collide with the keep-alive.
@@ -28,6 +28,8 @@ public sealed class AirplaySession : IDisposable
 
     private readonly RtspConnection _connection = new();
     private RtspSession? _rtsp;
+    private bool _airPlay1;
+    private AirPlay1Cipher? _airPlay1Cipher;
     private HapTransientPairing? _pairing;
     private RaopTimingServer? _timingServer;
     private EventChannel? _eventChannel;
@@ -48,6 +50,27 @@ public sealed class AirplaySession : IDisposable
 
         await _connection.ConnectAsync(device.Address.ToString(), device.Port);
         _rtsp = new RtspSession(_connection);
+        _airPlay1 = device.IsAirPlay1;
+        var (sharedSecret, dataPort, controlPort) = _airPlay1
+            ? await NegotiateAirPlay1Async(device.SupportsRsa)
+            : await NegotiateAirPlay2Async(latencyFrames);
+
+        _context = new RaopAudioContext { Ssrc = (uint)_rtsp.SessionId };
+        _context.Reset(latencyFrames);
+        Sender = new RaopAudioSender(RemoteIp, dataPort, _context, sharedSecret, _airPlay1Cipher);
+        ControlClient!.Start(RemoteIp, controlPort, _context, Sender);
+
+        var record = await _rtsp.Record();
+        if (_airPlay1 && record.Code != 200) throw new InvalidOperationException($"RECORD failed: {record.Code} {record.Message}");
+        await _rtsp.Flush(_rtsp.SessionId, _context.RtpSeq, _context.RtpTime);
+
+        if (options.InitialVolumePercent is { } vol) await SetVolumeAsync(vol);
+        if (options.KeepAlive) StartFeedbackLoop();
+        return Sender;
+    }
+
+    private async Task<(byte[]? SharedSecret, int DataPort, int ControlPort)> NegotiateAirPlay2Async(int latencyFrames)
+    {
         _pairing = new HapTransientPairing(_connection);
         await _pairing.PairAsync();
         var (outKey, inKey) = _pairing.EncryptionKeys(ControlSalt, ControlWriteInfo, ControlReadInfo);
@@ -62,32 +85,42 @@ public sealed class AirplaySession : IDisposable
         _eventChannel = await EventChannel.ConnectAsync(RemoteIp, eventPort, eventsOutKey, eventsInKey);
 
         ControlClient = new RaopControlClient(_connection.LocalIp);
-        var (sharedSecret, dataPort, controlPort) = await SetupAudioStreamAsync(ControlClient.Port, latencyFrames);
-
-        _context = new RaopAudioContext { Ssrc = (uint)_rtsp.SessionId };
-        _context.Reset(latencyFrames);
-        Sender = new RaopAudioSender(RemoteIp, dataPort, _context, sharedSecret);
-        ControlClient.Start(RemoteIp, controlPort, _context, Sender);
-
-        await _rtsp.Record();
-        await _rtsp.Flush(_rtsp.SessionId, _context.RtpSeq, _context.RtpTime);
-
-        if (options.InitialVolumePercent is { } vol) await SetVolumeAsync(vol);
-        if (options.KeepAlive) StartFeedbackLoop();
-        return Sender;
+        return await SetupAudioStreamAsync(ControlClient.Port, latencyFrames);
     }
+
+    /// <summary>The original protocol: no pairing or event channel. The secret is null because the audio is ALAC,
+    /// encrypted by <see cref="_airPlay1Cipher"/> if the speaker supports it.</summary>
+    private async Task<(byte[]? SharedSecret, int DataPort, int ControlPort)> NegotiateAirPlay1Async(bool encrypt)
+    {
+        if (encrypt) _airPlay1Cipher = new AirPlay1Cipher();
+        var announce = await _rtsp!.Announce(AirPlay1.BuildSdp(_rtsp.SessionId, _connection.LocalIp, RemoteIp, _airPlay1Cipher));
+        if (announce.Code != 200) throw new InvalidOperationException($"ANNOUNCE failed: {announce.Code} {announce.Message}");
+
+        _timingServer = await RaopTimingServer.StartAsync(_connection.LocalIp);
+        ControlClient = new RaopControlClient(_connection.LocalIp);
+        var setup = await _rtsp.SetupTransport(ControlClient.Port, _timingServer.Port);
+        if (setup.Code != 200) throw new InvalidOperationException($"SETUP failed: {setup.Code} {setup.Message}");
+        if (!setup.Headers.TryGetValue("Transport", out var transport))
+            throw new InvalidOperationException("speaker's SETUP reply has no Transport header");
+
+        if (setup.Headers.TryGetValue("Session", out var session)) _rtsp.ServerSessionId = session.Split(';')[0].Trim();
+        var (dataPort, controlPort) = AirPlay1.ParseTransport(transport);
+        Log.Debug($"airplay 1 setup ({(encrypt ? "encrypted" : "unencrypted")}): {transport}");
+        return (null, dataPort, controlPort);
+    }
+
+    private Task KeepAliveAsync() => _airPlay1 ? _rtsp!.Options() : _rtsp!.Feedback();
 
     private void StartFeedbackLoop()
     {
         _feedbackCts = new CancellationTokenSource();
         var token = _feedbackCts.Token;
-        var rtsp = _rtsp!;
         _ = Task.Run(async () =>
         {
             var strikes = 0;
             while (!token.IsCancellationRequested)
             {
-                try { await rtsp.Feedback(); strikes = 0; }
+                try { await KeepAliveAsync(); strikes = 0; }
                 catch (Exception ex)
                 {
                     Log.Warn($"feedback failed ({++strikes}/{FeedbackStrikes}): {ex.Message}");
@@ -117,7 +150,7 @@ public sealed class AirplaySession : IDisposable
     public async Task<double> PingAsync()
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        await _rtsp!.Feedback();
+        await KeepAliveAsync();
         return sw.Elapsed.TotalMilliseconds;
     }
 
@@ -196,5 +229,6 @@ public sealed class AirplaySession : IDisposable
         _eventChannel?.Dispose();
         _timingServer?.Dispose();
         _connection.Dispose();
+        _airPlay1Cipher?.Dispose();
     }
 }

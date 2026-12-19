@@ -25,7 +25,8 @@ public sealed class HapTransientPairing
 
     public async Task PairAsync()
     {
-        await _rtsp.SendAsync("POST", "/pair-pin-start", headers: Headers);
+        var pinResp = await _rtsp.SendAsync("POST", "/pair-pin-start", headers: Headers);
+        LogResponse("/pair-pin-start", pinResp);
 
         var m1 = Tlv8.Write(new Dictionary<int, byte[]>
         {
@@ -34,10 +35,20 @@ public sealed class HapTransientPairing
             [TlvValue.Flags] = new byte[] { 0x10 }, // TransientPairing
         });
         var m2Resp = await _rtsp.SendAsync("POST", "/pair-setup", contentType: "application/octet-stream", headers: Headers, body: m1);
+        LogResponse("/pair-setup M2", m2Resp);
         var m2 = Tlv8.Read(m2Resp.Body);
+        Log.Debug("pairing M2 TLVs: " + (m2.Count == 0
+            ? "(none)"
+            : string.Join(", ", m2.Select(t => $"0x{t.Key:X2} ({t.Value.Length} bytes)"))));
 
-        var salt = m2[TlvValue.Salt];
-        var serverPublic = m2[TlvValue.PublicKey];
+        if (m2.TryGetValue(TlvValue.Error, out var error))
+            throw new InvalidOperationException($"speaker refused pairing: {DescribeError(error)}");
+        if (m2Resp.Body.Length == 0)
+            throw new InvalidOperationException(
+                $"speaker sent an empty pair-setup reply ({m2Resp.Code} {m2Resp.Message}); it probably doesn't support AirPlay 2 pairing (AirPlay 1 only)");
+        if (!m2.TryGetValue(TlvValue.Salt, out var salt) || !m2.TryGetValue(TlvValue.PublicKey, out var serverPublic))
+            throw new InvalidOperationException(
+                $"speaker's pair-setup reply has no {(m2.ContainsKey(TlvValue.Salt) ? "public key" : "salt")} ({m2Resp.Code} {m2Resp.Message}, {m2Resp.Body.Length} bytes)");
 
         var (clientPublic, proof) = _srp.ComputeProof(serverPublic, salt);
 
@@ -47,7 +58,30 @@ public sealed class HapTransientPairing
             [TlvValue.PublicKey] = clientPublic,
             [TlvValue.Proof] = proof,
         });
-        await _rtsp.SendAsync("POST", "/pair-setup", contentType: "application/octet-stream", headers: Headers, body: m3);
+        var m4Resp = await _rtsp.SendAsync("POST", "/pair-setup", contentType: "application/octet-stream", headers: Headers, body: m3);
+        LogResponse("/pair-setup reply to M3", m4Resp);
+    }
+
+    private static void LogResponse(string step, RtspResponse resp) =>
+        Log.Debug($"pairing {step} -> {resp.Code} {resp.Message}; " +
+            $"headers [{string.Join(", ", resp.Headers.Select(h => $"{h.Key}: {h.Value}"))}]; " +
+            $"body {resp.Body.Length} bytes {Convert.ToHexString(resp.Body)}");
+
+    private static string DescribeError(byte[] value)
+    {
+        if (value.Length == 0) return "error TLV with no code";
+        var name = value[0] switch
+        {
+            1 => "Unknown",
+            2 => "Authentication",
+            3 => "Backoff",
+            4 => "MaxPeers",
+            5 => "MaxTries",
+            6 => "Unavailable",
+            7 => "Busy",
+            _ => "unrecognised code",
+        };
+        return $"{name} (error {value[0]})";
     }
 
     /// <summary>Derives (outputKey, inputKey) for a given channel salt/info, matching

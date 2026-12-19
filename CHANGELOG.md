@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+- AirPlay 1 support for speakers that don't do AirPlay 2, chosen automatically (tried on a Triangle AIO Twin).
+- `--volume` option for the headless `--cli` mode.
+- The log now shows each speaker's mDNS record and the pairing replies.
+
+### Fixed
+- A failed pairing now says what the speaker answered instead of "The given key '2' was not present in the dictionary".
+
 ## [1.0.0]
 
 First release.

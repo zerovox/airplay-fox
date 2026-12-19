@@ -1,5 +1,6 @@
 using AirplayFox;
 using AirplayFox.Audio;
+using AirplayFox.Protocol;
 using Xunit;
 
 public class RingTests
@@ -136,5 +137,87 @@ public class WireFormatTests
         var wire = new byte[2];
         PacketPump.ToWire(new byte[] { 0xFE, 0xFF }, wire);
         Assert.Equal(-2, (short)((wire[0] << 8) | wire[1]));
+    }
+}
+
+public class AirPlay1Tests
+{
+    [Theory]
+    [InlineData(true, "cn=1", "et=0,1", "vs=115.2")]                   // AirPlay 1 speaker: no features at all
+    [InlineData(true, "cn=0,1", "ft=0x445F8A00")]                      // only the low half
+    [InlineData(true, "ft=0x445F8A00,0x0")]
+    [InlineData(false, "ft=0x4A7FCFD5,0x38174FDE")]                    // Apple AirPlay 2 device
+    [InlineData(false, "ft=0xC05F8A00,0x1C340")]                       // third-party AirPlay 2 speaker
+    [InlineData(false, "ft=0x0,not-hex")]                              // unreadable: keep the AirPlay 2 default
+    public void Features_decide_the_protocol(bool airPlay1, params string[] txt) =>
+        Assert.Equal(airPlay1, AirPlay1.IsAirPlay1Only(txt));
+
+    [Theory]
+    [InlineData(true, "cn=1", "et=0,1")]
+    [InlineData(false, "cn=1", "et=0")]
+    [InlineData(false, "et=0,3,5")]
+    [InlineData(false, "cn=1")]
+    public void Encryption_is_used_only_when_offered(bool rsa, params string[] txt) =>
+        Assert.Equal(rsa, AirPlay1.SupportsRsa(txt));
+
+    [Fact]
+    public void Sdp_carries_the_key_only_when_encrypted()
+    {
+        using var cipher = new AirPlay1Cipher();
+        var plain = AirPlay1.BuildSdp(1, "10.0.0.1", "10.0.0.2", null);
+        var encrypted = AirPlay1.BuildSdp(1, "10.0.0.1", "10.0.0.2", cipher);
+        Assert.EndsWith("a=fmtp:96 352 0 16 40 10 14 2 255 0 0 44100\r\n", plain);
+        Assert.Equal($"{plain}a=rsaaeskey:{cipher.WrappedKey}\r\na=aesiv:{cipher.Iv}\r\n", encrypted);
+        Assert.Equal(256, Convert.FromBase64String(cipher.WrappedKey + "==").Length); // RSA-2048 block
+        Assert.Equal(16, Convert.FromBase64String(cipher.Iv + "==").Length);
+    }
+
+    [Fact]
+    public void Encryption_restarts_per_packet_and_leaves_the_tail_alone()
+    {
+        using var cipher = new AirPlay1Cipher();
+        var original = new byte[AirPlay1.AlacPacketSize];
+        new Random(5).NextBytes(original);
+        byte[] first = original.ToArray(), second = original.ToArray();
+        cipher.Encrypt(first);
+        cipher.Encrypt(second);
+        Assert.Equal(first, second);
+        var whole = original.Length / 16 * 16;
+        Assert.NotEqual(original[..16], first[..16]);
+        Assert.Equal(original[whole..], first[whole..]);
+    }
+
+    [Fact]
+    public void Transport_ports_are_read_and_a_missing_one_is_reported()
+    {
+        Assert.Equal((6000, 6001), AirPlay1.ParseTransport("RTP/AVP/UDP;unicast;interleaved=0-1;mode=record;control_port=6001;timing_port=6002;server_port=6000"));
+        var ex = Assert.Throws<InvalidOperationException>(() => AirPlay1.ParseTransport("RTP/AVP/UDP;unicast;control_port=6001"));
+        Assert.Contains("server_port", ex.Message);
+    }
+
+    /// <summary>Reads the frame back bit by bit, the way an ALAC decoder does.</summary>
+    [Fact]
+    public void Alac_frame_decodes_to_the_same_samples()
+    {
+        var pcm = new byte[RaopAudioContext.PacketSize];
+        new Random(3).NextBytes(pcm);
+        var frame = new byte[AirPlay1.AlacPacketSize];
+        AirPlay1.WriteAlacFrame(pcm, frame);
+
+        var pos = 0;
+        int Bits(int count)
+        {
+            var v = 0;
+            for (; count > 0; count--, pos++) v = v << 1 | frame[pos / 8] >> (7 - pos % 8) & 1;
+            return v;
+        }
+        Assert.Equal(1, Bits(3));   // stereo
+        Assert.Equal(0, Bits(16));
+        Assert.Equal(0, Bits(1));   // standard frame length, as given in the SDP
+        Assert.Equal(0, Bits(2));
+        Assert.Equal(1, Bits(1));   // not compressed
+        for (var i = 0; i < pcm.Length; i += 2) Assert.Equal(pcm[i] << 8 | pcm[i + 1], Bits(16));
+        Assert.Equal(7, Bits(3));   // end of frame
+        Assert.True(frame.Length * 8 - pos < 8, "only padding may follow");
     }
 }

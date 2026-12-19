@@ -142,6 +142,7 @@ WASAPI loopback ─▶ RateConverter ─▶ PcmRing ─▶ PacketPump ─▶ RTP
 - **Pairing:** HomeKit *transient* pairing (SRP-6a, fixed PIN), then ChaCha20-Poly1305 on the control and event channels.
 - **Audio:** 16-bit stereo PCM at 44.1 kHz, **big-endian on the wire**, one 352-frame RTP packet every 7.98 ms, encrypted, with a retransmit buffer so lost packets can be resent.
 - **Timing:** NTP-style timing responses plus periodic sync packets; playout latency is negotiated per session.
+- **AirPlay 1 speakers:** when the mDNS record shows no AirPlay 2 support, the app skips pairing and uses the original protocol: SDP `ANNOUNCE`, uncompressed ALAC frames, and RSA/AES encryption if the speaker offers it. Tried on a Triangle AIO Twin only.
 - **Keep-alive:** RTSP `/feedback` every 2 s and answering the speaker's event-channel messages — without both, the speaker drops the session after ~30–45 s.
 - **Auto latency:** a ~4 s probe streams inaudible silence, measures round-trip time and how many packets the speaker asks to be resent, and picks a latency from that. (The rule is deliberately cautious; fixed values are often lower.)
 
@@ -157,7 +158,8 @@ Written and maintained by Pritesh Kedar. Compatibility reports for other speaker
 
 ## Limitations
 
-- Windows only. Audio is sent as uncompressed PCM (no ALAC yet).
+- Windows only. Audio is sent uncompressed (raw PCM to AirPlay 2 speakers, uncompressed ALAC frames to AirPlay 1 speakers).
+- AirPlay 1 speakers that need a password or Apple's hardware authentication are not supported.
 - The audio-quality results above are judged by ear on one HomePod mini and one Wi-Fi network; the automated checks cover what is *sent*, not what is *heard*.
 - AirPlay 2 is reverse-engineered; a firmware update can break senders like this one.
 - Unsigned binaries (SmartScreen warning).

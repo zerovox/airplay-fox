@@ -13,6 +13,8 @@ public sealed class RtspSession
     public int SessionId { get; } = Random.Shared.Next();
     public string DacpId { get; } = Random.Shared.NextInt64().ToString("X");
     public uint ActiveRemote { get; } = (uint)Random.Shared.Next();
+    /// <summary>Session id the speaker chose in its SETUP reply (AirPlay 1 only); once set, every request carries it.</summary>
+    public string? ServerSessionId { get; set; }
     private int _cseq;
     // One request in flight at a time: the keep-alive loop, volume changes from the UI and the
     // tuner's pings all share this connection, and its framing is strictly request/response.
@@ -43,6 +45,7 @@ public sealed class RtspSession
         };
         if (headers != null)
             foreach (var (k, v) in headers) hdrs[k] = v;
+        if (ServerSessionId != null) hdrs["Session"] = ServerSessionId;
 
         return await Connection.SendAsync(method, uri ?? Uri, protocol, UserAgent, contentType, hdrs, body);
         }
@@ -51,6 +54,20 @@ public sealed class RtspSession
 
     public Task<RtspResponse> Setup(IDictionary<string, object> body) =>
         Exchange("SETUP", body: Plist.Encode(body), contentType: "application/x-apple-binary-plist");
+
+    /// <summary>AirPlay 1: describes the stream (SDP) before SETUP.</summary>
+    public Task<RtspResponse> Announce(string sdp) =>
+        Exchange("ANNOUNCE", contentType: "application/sdp", body: System.Text.Encoding.UTF8.GetBytes(sdp));
+
+    /// <summary>AirPlay 1: SETUP swaps UDP ports in a Transport header instead of a plist.</summary>
+    public Task<RtspResponse> SetupTransport(int controlPort, int timingPort) =>
+        Exchange("SETUP", headers: new Dictionary<string, string>
+        {
+            ["Transport"] = $"RTP/AVP/UDP;unicast;interleaved=0-1;mode=record;control_port={controlPort};timing_port={timingPort}",
+        });
+
+    /// <summary>AirPlay 1 keep-alive: /feedback is AirPlay 2, but every RTSP speaker answers OPTIONS.</summary>
+    public Task<RtspResponse> Options() => Exchange("OPTIONS", uri: "*");
 
     public Task<RtspResponse> Record() => Exchange("RECORD");
 

@@ -8,7 +8,8 @@ namespace AirplayFox.Protocol;
 
 /// <summary>
 /// Sends one RTP audio packet at a time over the UDP data channel, ChaCha20
-/// encrypted with the shared secret negotiated in the second SETUP call.
+/// encrypted with the shared secret negotiated in the second SETUP call
+/// (or, without a secret, as ALAC for AirPlay 1 speakers).
 /// Mirrors pyatv's AirPlayV2.send_audio_packet + StreamClient._send_packet.
 /// Pacing is the caller's responsibility - for live capture, feeding frames
 /// from the WASAPI callback as they arrive already paces this correctly, so
@@ -29,16 +30,18 @@ public sealed class RaopAudioSender : IDisposable
     private readonly UdpClient _udp;
     private readonly IPEndPoint _remote;
     private readonly RaopAudioContext _context;
-    private readonly Chacha20Cipher _cipher;
+    private readonly Chacha20Cipher? _cipher; // null = AirPlay 1
+    private readonly AirPlay1Cipher? _airPlay1Cipher; // null = unencrypted, when _cipher is null too
     private readonly ConcurrentDictionary<ushort, byte[]> _backlog = new();
     private readonly ConcurrentQueue<ushort> _backlogOrder = new();
 
-    public RaopAudioSender(string remoteIp, int remotePort, RaopAudioContext context, byte[] sharedSecret)
+    public RaopAudioSender(string remoteIp, int remotePort, RaopAudioContext context, byte[]? sharedSecret, AirPlay1Cipher? airPlay1Cipher = null)
     {
         _udp = new UdpClient();
         _remote = new IPEndPoint(IPAddress.Parse(remoteIp), remotePort);
         _context = context;
-        _cipher = new Chacha20Cipher(sharedSecret, sharedSecret);
+        _cipher = sharedSecret is null ? null : new Chacha20Cipher(sharedSecret, sharedSecret);
+        _airPlay1Cipher = airPlay1Cipher;
     }
 
     public bool TryGetBacklogPacket(ushort seqno, out byte[] packet) => _backlog.TryGetValue(seqno, out packet!);
@@ -61,14 +64,24 @@ public sealed class RaopAudioSender : IDisposable
         BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(8, 4), _context.Ssrc);
         _firstPacket = false;
 
-        var nonce = _cipher.OutNoncePeek();
-        var aad = header.AsSpan(4, 8).ToArray();
-        var encrypted = _cipher.Encrypt(pcmFrame.ToArray(), aad: aad);
+        byte[] packet;
+        if (_cipher is null)
+        {
+            packet = new byte[header.Length + AirPlay1.AlacPacketSize];
+            AirPlay1.WriteAlacFrame(pcmFrame, packet.AsSpan(header.Length));
+            _airPlay1Cipher?.Encrypt(packet.AsSpan(header.Length));
+        }
+        else
+        {
+            var nonce = _cipher.OutNoncePeek();
+            var aad = header.AsSpan(4, 8).ToArray();
+            var encrypted = _cipher.Encrypt(pcmFrame.ToArray(), aad: aad);
 
-        var packet = new byte[header.Length + encrypted.Length + 8];
+            packet = new byte[header.Length + encrypted.Length + 8];
+            Buffer.BlockCopy(encrypted, 0, packet, header.Length, encrypted.Length);
+            Buffer.BlockCopy(nonce, 4, packet, header.Length + encrypted.Length, 8); // last 8 bytes of the 12-byte nonce
+        }
         Buffer.BlockCopy(header, 0, packet, 0, header.Length);
-        Buffer.BlockCopy(encrypted, 0, packet, header.Length, encrypted.Length);
-        Buffer.BlockCopy(nonce, 4, packet, header.Length + encrypted.Length, 8); // last 8 bytes of the 12-byte nonce
 
         _udp.Send(packet, packet.Length, _remote);
 
