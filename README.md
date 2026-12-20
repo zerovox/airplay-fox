@@ -34,7 +34,7 @@ Tested on Windows 10. Windows 11 has not been tested.
    - `AirplayFox-…-win-x64.zip` — small download; needs the [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0).
 2. Unzip anywhere and run `AirplayFox.exe`.
 3. Windows SmartScreen will warn that the app is unsigned: **More info → Run anyway**.
-4. If Windows Firewall asks, allow it on **Private networks** — the speaker sends timing and "please resend" packets back to your PC.
+4. If Windows Firewall asks, allow it on **Private networks** — the speaker sends timing and "please resend" packets back to your PC. Speakers that use PTP timing (see below) also send to UDP ports 319 and 320.
 
 Check the download against `SHA256SUMS.txt` from the release if you like:
 
@@ -74,7 +74,9 @@ Latency is how long the speaker waits before playing, and it is also its safety 
 
 ## Troubleshooting: HomePod not listed, no sound, crackling
 
-- **No speaker listed** — PC and speaker must be on the same network/subnet; set your network profile to *Private*; wait ~10 s for discovery.
+- **No speaker listed** — PC and speaker must be on the same network, or on subnets your router relays mDNS between; set your network profile to *Private*; wait ~10 s for discovery.
+- **"audio SETUP failed: 400" after a ~32 s wait** — the speaker needs PTP timing; update to a version with PTP support.
+- **"…needs PTP timing, which uses UDP ports 319 and 320, but they can't be opened"** — another PTP program is using those ports; close it while streaming to a PTP speaker.
 - **Connected but silent** — make sure something is actually playing on the *default* Windows output device; turn off *Mute this PC's speakers*; check the speaker volume in the menu.
 - **Crackle / dropouts** — raise the latency one step; prefer Ethernet on the PC and a strong signal at the speaker.
 - **Fox shows but menu says "Reconnecting"** — the speaker stopped answering; it retries with backoff. See the log.
@@ -90,7 +92,7 @@ Windows has no system-wide AirPlay audio output. AirplayFox is a small tray app 
 No. Discovery uses mDNS built into the app and audio is captured with WASAPI loopback. No driver is installed.
 
 ### Does it work with other AirPlay 2 speakers?
-Unknown. Only a HomePod mini was tested; the full-size HomePod has not been. Speakers that accept HomeKit transient pairing might work. Reports are welcome through the speaker compatibility issue template.
+Some do. Tested: a HomePod mini and a Samsung HW-Q990D soundbar (which needs PTP timing, see below); the full-size HomePod has not been. Speakers that accept HomeKit transient pairing might work. Reports are welcome through the speaker compatibility issue template.
 
 ### Does it work on Windows 11?
 Not tested. It was tested on Windows 10 only.
@@ -99,7 +101,7 @@ Not tested. It was tested on Windows 10 only.
 Set the latency (0.00-4.00 s) from the tray menu. On the author's HomePod mini, 0.25 s worked cleanly; your result depends on your Wi-Fi.
 
 ### Does it work on macOS or Linux, or with ALAC?
-No. Windows only, and audio is sent as uncompressed PCM (no ALAC yet).
+Windows only. Audio is not compressed: AirPlay 2 speakers get raw PCM, AirPlay 1 speakers get uncompressed ALAC frames.
 
 ### Is it safe? Why the SmartScreen warning?
 The binaries are unsigned. The source is MIT-licensed and the release includes SHA256SUMS.txt so you can verify the download or build from source.
@@ -119,6 +121,14 @@ dotnet build src/AirplayFox -c Release
 
 dotnet test tests/AirplayFox.Tests          # ring buffer, drift rule, tuner, 48 kHz resampling, wire format
 ```
+
+### Install your build and start it with Windows
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\install.ps1
+```
+
+Installs to `%LOCALAPPDATA%\Programs\AirplayFox`, adds a Start menu shortcut and starts the app each time you sign in. Run it again to update; add `-NoStartup` to skip the start at sign-in, or `-Uninstall` to remove it.
 
 ### Headless test mode
 
@@ -142,6 +152,7 @@ WASAPI loopback ─▶ RateConverter ─▶ PcmRing ─▶ PacketPump ─▶ RTP
 - **Pairing:** HomeKit *transient* pairing (SRP-6a, fixed PIN), then ChaCha20-Poly1305 on the control and event channels.
 - **Audio:** 16-bit stereo PCM at 44.1 kHz, **big-endian on the wire**, one 352-frame RTP packet every 7.98 ms, encrypted, with a retransmit buffer so lost packets can be resent.
 - **Timing:** NTP-style timing responses plus periodic sync packets; playout latency is negotiated per session.
+- **PTP timing:** non-Apple AirPlay 2 speakers that advertise PTP (feature bit 41), such as Samsung soundbars, get a small built-in PTP master clock instead (unicast Announce, Sync, Follow_Up and Delay_Resp on UDP 319/320, laid out like OwnTone's libairptp), `timingProtocol: PTP` in the SETUP, a `SETPEERS` peer list and type 0xD7 sync packets. Those speakers accept an NTP session but then stall for ~32 s on the audio SETUP and answer 400. Apple speakers stay on NTP. Tried on a Samsung HW-Q990D only.
 - **AirPlay 1 speakers:** when the mDNS record shows no AirPlay 2 support, the app skips pairing and uses the original protocol: SDP `ANNOUNCE`, uncompressed ALAC frames, and RSA/AES encryption if the speaker offers it. Tried on a Triangle AIO Twin only.
 - **Keep-alive:** RTSP `/feedback` every 2 s and answering the speaker's event-channel messages — without both, the speaker drops the session after ~30–45 s.
 - **Auto latency:** a ~4 s probe streams inaudible silence, measures round-trip time and how many packets the speaker asks to be resent, and picks a latency from that. (The rule is deliberately cautious; fixed values are often lower.)

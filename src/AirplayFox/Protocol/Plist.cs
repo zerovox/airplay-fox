@@ -9,6 +9,10 @@ public static class Plist
     public static byte[] Encode(IDictionary<string, object> dict) =>
         BinaryPropertyListWriter.WriteToArray(ToNs(dict));
 
+    /// <summary>A plist whose root is an array (SETPEERS bodies).</summary>
+    public static byte[] EncodeArray(IEnumerable<object> items) =>
+        BinaryPropertyListWriter.WriteToArray(ListToNs(items));
+
     public static Dictionary<string, object> Decode(byte[] data)
     {
         var parsed = PropertyListParser.Parse(data);

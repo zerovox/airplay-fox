@@ -6,10 +6,14 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 - AirPlay 1 support for speakers that don't do AirPlay 2, chosen automatically (tried on a Triangle AIO Twin).
+- `tools/install.ps1`: builds and installs the app for the current user and starts it at sign-in.
+- Runs on a newer .NET when .NET 8 isn't installed.
+- PTP timing for non-Apple AirPlay 2 speakers that need it, such as Samsung soundbars (tried on an HW-Q990D). Apple speakers keep NTP timing.
 - `--volume` option for the headless `--cli` mode.
-- The log now shows each speaker's mDNS record and the pairing replies.
+- The log now shows each speaker's mDNS record, the pairing replies, the speaker's event-channel messages and, for PTP speakers, its clock announcements.
 
 ### Fixed
+- Speakers whose address arrives in a separate mDNS message from their service record (common when a router relays mDNS between subnets) are now found reliably.
 - A failed pairing now says what the speaker answered instead of "The given key '2' was not present in the dictionary".
 
 ## [1.0.0]

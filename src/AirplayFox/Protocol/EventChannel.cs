@@ -100,6 +100,22 @@ public sealed class EventChannel : IDisposable
     /// buffered and replies "200 OK" to each, mirroring pyatv's
     /// EventChannel.handle_received. Leaves any trailing partial message in
     /// _buffer for the next read.</summary>
+    /// <summary>Event bodies are usually binary plists (state changes, errors); show them for the log.</summary>
+    private static string Describe(byte[] body)
+    {
+        if (body.Length == 0) return "(no body)";
+        try { return Flatten(Plist.Decode(body)); }
+        catch { return $"{body.Length} bytes {Convert.ToHexString(body.AsSpan(0, Math.Min(body.Length, 64)))}"; }
+    }
+
+    private static string Flatten(object? value) => value switch
+    {
+        Dictionary<string, object> d => "{" + string.Join(", ", d.Select(kv => $"{kv.Key}={Flatten(kv.Value)}")) + "}",
+        List<object> l => "[" + string.Join(", ", l.Select(Flatten)) + "]",
+        byte[] b => $"<{b.Length} bytes>",
+        _ => value?.ToString() ?? "null",
+    };
+
     private async Task HandleReceivedAsync(CancellationToken ct)
     {
         while (_buffer.Length > 0)
@@ -133,6 +149,7 @@ public sealed class EventChannel : IDisposable
             if (_buffer.Length - bodyStart < contentLength) break; // body not fully buffered yet
 
             var consumed = bodyStart + contentLength;
+            Log.Debug($"[EventChannel] {lines[0]}: {Describe(_buffer.AsSpan(bodyStart, contentLength).ToArray())}");
             var protocol = match.Groups[3].Value;
             var version = match.Groups[4].Value;
 

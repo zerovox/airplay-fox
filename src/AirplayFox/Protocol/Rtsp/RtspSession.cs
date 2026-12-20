@@ -71,6 +71,11 @@ public sealed class RtspSession
 
     public Task<RtspResponse> Record() => Exchange("RECORD");
 
+    /// <summary>PTP sessions: tells the speaker who shares the clock. The odd Content-Type is what iOS and OwnTone send.
+    /// SETPEERSX (feature bit 52) carries full timing-peer dictionaries, SETPEERS just their addresses.</summary>
+    public Task<RtspResponse> SetPeers(bool extended, IEnumerable<object> peers) =>
+        Exchange(extended ? "SETPEERSX" : "SETPEERS", contentType: "/peer-list-changed", body: Plist.EncodeArray(peers));
+
     /// <summary>Keep-alive ping HomePod expects during an active RAOP session
     /// ("Start keep-alive task to ensure connection is not closed by remote
     /// device" - pyatv's stream_client.py, sent every 2s via its

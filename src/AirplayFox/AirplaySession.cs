@@ -32,7 +32,12 @@ public sealed class AirplaySession : IDisposable
     private AirPlay1Cipher? _airPlay1Cipher;
     private HapTransientPairing? _pairing;
     private RaopTimingServer? _timingServer;
+    private PtpMaster? _ptp;
+    private bool _recorded;
     private EventChannel? _eventChannel;
+
+    /// <summary>Our identity in PTP timing-peer lists; fixed for this run of the app, like the PTP clock ID.</summary>
+    private static readonly string TimingPeerId = Guid.NewGuid().ToString().ToUpperInvariant();
     private RaopAudioContext? _context;
     private CancellationTokenSource? _feedbackCts;
     private int _died;
@@ -53,15 +58,18 @@ public sealed class AirplaySession : IDisposable
         _airPlay1 = device.IsAirPlay1;
         var (sharedSecret, dataPort, controlPort) = _airPlay1
             ? await NegotiateAirPlay1Async(device.SupportsRsa)
-            : await NegotiateAirPlay2Async(latencyFrames);
+            : await NegotiateAirPlay2Async(device, latencyFrames);
 
         _context = new RaopAudioContext { Ssrc = (uint)_rtsp.SessionId };
         _context.Reset(latencyFrames);
         Sender = new RaopAudioSender(RemoteIp, dataPort, _context, sharedSecret, _airPlay1Cipher);
         ControlClient!.Start(RemoteIp, controlPort, _context, Sender);
 
-        var record = await _rtsp.Record();
-        if (_airPlay1 && record.Code != 200) throw new InvalidOperationException($"RECORD failed: {record.Code} {record.Message}");
+        if (!_recorded)
+        {
+            var record = await _rtsp.Record();
+            if (_airPlay1 && record.Code != 200) throw new InvalidOperationException($"RECORD failed: {record.Code} {record.Message}");
+        }
         await _rtsp.Flush(_rtsp.SessionId, _context.RtpSeq, _context.RtpTime);
 
         if (options.InitialVolumePercent is { } vol) await SetVolumeAsync(vol);
@@ -69,24 +77,57 @@ public sealed class AirplaySession : IDisposable
         return Sender;
     }
 
-    private async Task<(byte[]? SharedSecret, int DataPort, int ControlPort)> NegotiateAirPlay2Async(int latencyFrames)
+    private async Task<(byte[]? SharedSecret, int DataPort, int ControlPort)> NegotiateAirPlay2Async(AirplayDevice device, int latencyFrames)
     {
         _pairing = new HapTransientPairing(_connection);
         await _pairing.PairAsync();
         var (outKey, inKey) = _pairing.EncryptionKeys(ControlSalt, ControlWriteInfo, ControlReadInfo);
         _connection.Session.Enable(outKey, inKey);
 
-        _timingServer = await RaopTimingServer.StartAsync(_connection.LocalIp);
-        var eventPort = await SetupBaseAsync(_timingServer.Port);
+        int eventPort;
+        if (device.UsePtp)
+        {
+            // Open the PTP ports first so a busy port fails fast, before the speaker is told to expect our clock.
+            _ptp = PtpMaster.Bind(_connection.LocalIp);
+            (eventPort, var ptpPeer) = await SetupBasePtpAsync();
+            _ptp.Start(ptpPeer);
+        }
+        else
+        {
+            _timingServer = await RaopTimingServer.StartAsync(_connection.LocalIp);
+            eventPort = await SetupBaseAsync(_timingServer.Port);
+        }
 
         // The event channel's key pair is deliberately swapped vs the control channel (confirmed against pyatv's
         // airplayv2.py), and its messages must each be answered with 200 OK or the speaker drops the session.
         var (eventsOutKey, eventsInKey) = _pairing.EncryptionKeys(EventsSalt, EventsReadInfo, EventsWriteInfo);
         _eventChannel = await EventChannel.ConnectAsync(RemoteIp, eventPort, eventsOutKey, eventsInKey);
 
-        ControlClient = new RaopControlClient(_connection.LocalIp);
+        if (_ptp != null)
+        {
+            // OwnTone's order for PTP speakers (what iOS does): RECORD and the peer list come before the stream SETUP.
+            var record = await _rtsp!.Record();
+            if (record.Code != 200) throw new InvalidOperationException($"RECORD failed: {record.Code} {record.Message}");
+            _recorded = true;
+            var peers = await _rtsp.SetPeers(device.SupportsSetPeersX, device.SupportsSetPeersX
+                ? [TimingPeerInfo(TimingPeerId, (long)PtpMaster.ClockId, _connection.LocalIp),
+                   TimingPeerInfo(Guid.NewGuid().ToString().ToUpperInvariant(), 0, RemoteIp)]
+                : [RemoteIp, _connection.LocalIp]);
+            if (peers.Code != 200) throw new InvalidOperationException($"SETPEERS failed: {peers.Code} {peers.Message}");
+        }
+
+        ControlClient = new RaopControlClient(_connection.LocalIp) { PtpClockId = _ptp != null ? PtpMaster.ClockId : null };
         return await SetupAudioStreamAsync(ControlClient.Port, latencyFrames);
     }
+
+    private static Dictionary<string, object> TimingPeerInfo(string id, long clockId, string address) => new()
+    {
+        ["ID"] = id,
+        ["DeviceType"] = 0,
+        ["ClockID"] = clockId,
+        ["SupportsClockPortMatchingOverride"] = false,
+        ["Addresses"] = new List<object> { address },
+    };
 
     /// <summary>The original protocol: no pairing or event channel. The secret is null because the audio is ALAC,
     /// encrypted by <see cref="_airPlay1Cipher"/> if the speaker supports it.</summary>
@@ -186,6 +227,48 @@ public sealed class AirplaySession : IDisposable
         return body.TryGetValue("eventPort", out var p) ? Convert.ToInt32(p) : 0;
     }
 
+    /// <summary>Session SETUP for PTP speakers: no timing port; instead our clock's identity and address, and the
+    /// speaker answers with its own. Returns the event port and the address to send PTP messages to.</summary>
+    private async Task<(int EventPort, System.Net.IPAddress PtpPeer)> SetupBasePtpAsync()
+    {
+        var self = TimingPeerInfo(TimingPeerId, (long)PtpMaster.ClockId, _connection.LocalIp);
+        var resp = await _rtsp!.Setup(new Dictionary<string, object>
+        {
+            ["deviceID"] = "AA:BB:CC:DD:EE:FF",
+            ["sessionUUID"] = Guid.NewGuid().ToString().ToUpperInvariant(),
+            ["groupUUID"] = Guid.NewGuid().ToString().ToUpperInvariant(),
+            ["timingProtocol"] = "PTP",
+            ["timingPeerInfo"] = self,
+            ["timingPeerList"] = new List<object> { self },
+            ["isMultiSelectAirPlay"] = true,
+            ["groupContainsGroupLeader"] = false,
+            ["macAddress"] = "AA:BB:CC:DD:EE:FF",
+            ["model"] = "iPhone14,3",
+            ["name"] = "AirplayFox",
+            ["osBuildVersion"] = "20F66",
+            ["osName"] = "iPhone OS",
+            ["osVersion"] = "16.5",
+            ["senderSupportsRelay"] = false,
+            ["sourceVersion"] = "690.7.1",
+            ["statsCollectionEnabled"] = false,
+        });
+        if (resp.Code != 200) throw new InvalidOperationException($"base SETUP failed: {resp.Code} {resp.Message}");
+        var body = Plist.Decode(resp.Body);
+        var eventPort = body.TryGetValue("eventPort", out var p) ? Convert.ToInt32(p) : 0;
+        var peer = PtpPeerAddress(body) ?? System.Net.IPAddress.Parse(RemoteIp);
+        Log.Debug($"ptp setup: speaker timing peer {peer}");
+        return (eventPort, peer);
+    }
+
+    /// <summary>The first IPv4 address in the SETUP reply's timingPeerInfo, which is where the speaker's PTP lives.</summary>
+    public static System.Net.IPAddress? PtpPeerAddress(IReadOnlyDictionary<string, object> setupReply) =>
+        setupReply.TryGetValue("timingPeerInfo", out var info) && info is Dictionary<string, object> d
+        && d.TryGetValue("Addresses", out var a) && a is List<object> addresses
+            ? addresses.OfType<string>()
+                .Select(s => System.Net.IPAddress.TryParse(s, out var ip) ? ip : null)
+                .FirstOrDefault(ip => ip?.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+            : null;
+
     private async Task<(byte[] SharedSecret, int DataPort, int ControlPort)> SetupAudioStreamAsync(int localControlPort, int latencyFrames)
     {
         // The key only has to match what we send in "shk"; deriving it from the session keys keeps it fresh per session.
@@ -228,6 +311,7 @@ public sealed class AirplaySession : IDisposable
         ControlClient?.Dispose();
         _eventChannel?.Dispose();
         _timingServer?.Dispose();
+        _ptp?.Dispose();
         _connection.Dispose();
         _airPlay1Cipher?.Dispose();
     }

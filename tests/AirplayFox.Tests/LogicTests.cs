@@ -221,3 +221,132 @@ public class AirPlay1Tests
         Assert.True(frame.Length * 8 - pos < 8, "only padding may follow");
     }
 }
+
+public class PtpTests
+{
+    private const string Samsung = "cn=0,1 da=true et=0 ft=0xC05F8A00,0x1C340 md=0,1,2 am=HW-Q990D sf=0x4 tp=UDP vn=65537 vs=366.0";
+    private const string AppleTv = "cn=0,1,2,3 da=true et=0,3,5 ft=0x4A7FDFD5,0x3C177FDE sf=0x644 md=0,1,2 am=AppleTV14,1 tp=UDP";
+    private const string Triangle = "txtvers=1 ch=2 cn=1 et=0,1 md=0,1,2 sr=44100 ss=16 tp=UDP vn=65537 vs=115.2";
+
+    [Fact]
+    public void Features_parse_both_halves()
+    {
+        Assert.Equal(0x0001C340_C05F8A00UL, Features.Parse(Samsung.Split(' ')));
+        Assert.Equal(0xC05F8A00UL, Features.Parse(["ft=0xC05F8A00"]));
+        Assert.Null(Features.Parse(Triangle.Split(' ')));
+    }
+
+    [Theory]
+    [InlineData(Samsung, true, false, false)]
+    [InlineData(AppleTv, true, true, true)]
+    [InlineData(Triangle, false, false, false)]
+    public void Ptp_support_and_apple_models(string txt, bool ptp, bool setPeersX, bool apple)
+    {
+        var strings = txt.Split(' ');
+        Assert.Equal(ptp, Features.Has(strings, Features.SupportsPtp));
+        Assert.Equal(setPeersX, Features.Has(strings, Features.SupportsSetPeersExtendedMessage));
+        Assert.Equal(apple, Features.IsAppleModel(strings));
+    }
+
+    [Fact]
+    public void Only_non_apple_ptp_speakers_use_ptp()
+    {
+        var any = new AirplayDevice("x", "x.local", 7000, System.Net.IPAddress.Loopback);
+        Assert.True((any with { SupportsPtp = true }).UsePtp);
+        Assert.False((any with { SupportsPtp = true, IsApple = true }).UsePtp);
+        Assert.False(any.UsePtp);
+    }
+
+    [Fact]
+    public void Messages_have_libairptp_sizes_and_headers()
+    {
+        var sync = PtpMaster.BuildSync(7);
+        var follow = PtpMaster.BuildFollowUp(7, 5_000_000_123);
+        var announce = PtpMaster.BuildAnnounce(1);
+        var signaling = PtpMaster.BuildSignaling(1);
+        Assert.Equal([44, 96, 76, 106], new[] { sync.Length, follow.Length, announce.Length, signaling.Length });
+
+        Assert.Equal(0x10, sync[0]);                      // Sync, transportSpecific 1
+        Assert.Equal(0x18, follow[0]);                    // Follow_Up
+        Assert.Equal(0x1B, announce[0]);
+        Assert.Equal(0x1C, signaling[0]);
+        Assert.Equal(2, sync[1]);
+        Assert.Equal(new byte[] { 0x06, 0x08 }, sync[6..8]);   // unicast, two-step, PTP timescale
+        Assert.Equal(new byte[] { 0x04, 0x08 }, follow[6..8]);
+        Assert.Equal(new byte[] { 0x00, 0x2C }, sync[2..4]);   // messageLength
+        Assert.Equal(sync[30..32], follow[30..32]);            // Follow_Up repeats the Sync's sequence id
+        Assert.Equal(unchecked((byte)-3), sync[33]);
+        Assert.Equal(0x05, signaling[32]);
+        Assert.Equal(unchecked((byte)-128), signaling[33]);
+
+        var clock = BitConverter.GetBytes(PtpMaster.ClockId); Array.Reverse(clock);
+        Assert.Equal(clock, sync[20..28]);
+        Assert.Equal(new byte[] { 0x80, 0x05 }, sync[28..30]);
+        Assert.Equal(0xFF, clock[0]);
+        Assert.Equal(0xFF, clock[1]);
+
+        // 5.000000123 s: seconds 0x0000_00000005, nanoseconds 123
+        Assert.Equal(new byte[] { 0, 0, 0, 0, 0, 5, 0, 0, 0, 123 }, follow[34..44]);
+        Assert.Equal(new byte[] { 0x00, 0x03, 0x00, 0x1C, 0x00, 0x80, 0xC2, 0x00, 0x00, 0x01 }, follow[44..54]);
+        Assert.Equal(new byte[] { 0x00, 0x03, 0x00, 0x10, 0x00, 0x0D, 0x93, 0x00, 0x00, 0x04 }, follow[76..86]);
+        Assert.Equal(clock, follow[86..94]);
+
+        Assert.Equal(new byte[] { 128, 0x06, 0x21, 0x43, 0x6A, 128 }, announce[47..53]);
+        Assert.Equal(clock, announce[53..61]);
+        Assert.Equal(0x20, announce[63]);
+        Assert.Equal(new byte[] { 0x00, 0x08, 0x00, 0x08 }, announce[64..68]);
+
+        Assert.Equal(new byte[] { 0x00, 0x03, 0x00, 0x16, 0x00, 0x0D, 0x93, 0x00, 0x00, 0x01, 0, 0, 3, 1 }, signaling[44..58]);
+        Assert.Equal(new byte[] { 0x00, 0x03, 0x00, 0x20, 0x00, 0x0D, 0x93, 0x00, 0x00, 0x05, 0, 0, 3, 1 }, signaling[70..84]);
+    }
+
+    [Fact]
+    public void Delay_resp_echoes_the_request()
+    {
+        var req = new byte[44];
+        req[0] = 0x11;
+        for (var i = 20; i < 30; i++) req[i] = (byte)i;  // the speaker's port identity
+        req[30] = 0x12; req[31] = 0x34;
+        var resp = PtpMaster.BuildDelayResp(req, 2_500_000_000);
+        Assert.Equal(54, resp.Length);
+        Assert.Equal(0x19, resp[0]);
+        Assert.Equal(new byte[] { 0x12, 0x34 }, resp[30..32]);
+        Assert.Equal(new byte[] { 0, 0, 0, 0, 0, 2, 0x1D, 0xCD, 0x65, 0x00 }, resp[34..44]);
+        Assert.Equal(req[20..30], resp[44..54]);
+    }
+
+    [Fact]
+    public void Sync_packet_ties_rtp_time_to_network_time()
+    {
+        var p = RaopControlClient.BuildPtpSync(true, 1000, 0x0102030405060708, 11025, 0xFFFF0A0B0C0D0E0F);
+        Assert.Equal(28, p.Length);
+        Assert.Equal(new byte[] { 0x90, 0xD7, 0x00, 0x06 }, p[..4]);
+        Assert.Equal(new byte[] { 0, 0, 0x03, 0xE8 }, p[4..8]);
+        Assert.Equal(new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 }, p[8..16]);
+        Assert.Equal(new byte[] { 0, 0, 0x2E, 0xF9 }, p[16..20]);   // 1000 + 11025
+        Assert.Equal(new byte[] { 0xFF, 0xFF, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F }, p[20..28]);
+        Assert.Equal(0x80, RaopControlClient.BuildPtpSync(false, 0, 0, 0, 0)[0]);
+    }
+
+    [Fact]
+    public void Ptp_peer_is_first_ipv4_in_setup_reply()
+    {
+        var reply = new Dictionary<string, object>
+        {
+            ["timingPeerInfo"] = new Dictionary<string, object>
+            {
+                ["Addresses"] = new List<object> { "fe80::1", "192.168.1.50", "10.0.0.2" },
+            },
+        };
+        Assert.Equal(System.Net.IPAddress.Parse("192.168.1.50"), AirplaySession.PtpPeerAddress(reply));
+        Assert.Null(AirplaySession.PtpPeerAddress(new Dictionary<string, object>()));
+    }
+
+    [Fact]
+    public void Setpeers_body_is_a_plist_array()
+    {
+        var body = Plist.EncodeArray(["192.168.1.50", "192.168.1.215"]);
+        var parsed = (Claunia.PropertyList.NSArray)Claunia.PropertyList.PropertyListParser.Parse(body);
+        Assert.Equal(new[] { "192.168.1.50", "192.168.1.215" }, parsed.Select(o => o.ToString()!).ToArray());
+    }
+}

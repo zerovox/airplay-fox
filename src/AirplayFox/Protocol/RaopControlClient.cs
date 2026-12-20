@@ -29,6 +29,10 @@ public sealed class RaopControlClient : IDisposable
     /// receiver's control port is known from the SETUP response.</summary>
     public RaopControlClient(string localIp) => _udp = new UdpClient(new IPEndPoint(IPAddress.Parse(localIp), 0));
 
+    /// <summary>Set for speakers on PTP timing (see <see cref="PtpMaster"/>): sync packets then tie RTP time to
+    /// that clock (type 0xD7) instead of NTP time (0xD4).</summary>
+    public ulong? PtpClockId { get; init; }
+
     public int Port => ((IPEndPoint)_udp.Client.LocalEndPoint!).Port;
 
     public void Start(string remoteIp, int remoteControlPort, RaopAudioContext context, RaopAudioSender sender)
@@ -36,7 +40,7 @@ public sealed class RaopControlClient : IDisposable
         _context = context;
         _sender = sender;
         _remote = new IPEndPoint(IPAddress.Parse(remoteIp), remoteControlPort);
-        _ = Task.Run(() => SyncLoop(_cts.Token));
+        _ = Task.Run(() => PtpClockId is { } clockId ? PtpSyncLoop(clockId, _cts.Token) : SyncLoop(_cts.Token));
         _ = Task.Run(() => ReceiveLoop(_cts.Token));
     }
 
@@ -122,6 +126,73 @@ public sealed class RaopControlClient : IDisposable
 
             lastSyncTime = Ntp.FromTimestamp(context.HeadTs, RaopAudioContext.SampleRate);
         }
+    }
+
+    private const long PtpRebaseNs = 50_000_000;
+
+    /// <summary>PTP flavour of the sync loop. Packet n of the stream (RTP time n + latency) leaves at t0 + n/rate on
+    /// the pump's Stopwatch schedule and should play at t0 + (n + latency)/rate, so "RTP time r plays at t0 + r/rate"
+    /// and each sync packet says exactly that. t0 is measured once the pump is running and only moved if the pump
+    /// falls behind its schedule (a stall), so the speaker sees one steady timeline instead of 8 ms of jitter.</summary>
+    private async Task PtpSyncLoop(ulong clockId, CancellationToken ct)
+    {
+        var context = _context!;
+        var remote = _remote!;
+        long? t0 = null;
+        var pumpRunning = false;
+        var first = true;
+        var nextPeriodic = 0L;
+        var lastSent = -1L;
+
+        while (!ct.IsCancellationRequested)
+        {
+            var sent = context.HeadTs - context.StartTs;
+            var now = PtpMaster.NowNs();
+            var estimate = now - FramesToNs(sent);
+            var send = false;
+            if (t0 is null) { t0 = estimate; send = true; }
+            else if (sent > 0 && !pumpRunning) { pumpRunning = true; t0 = estimate; send = true; }
+            // Only while packets are flowing: when the pump stops (shutdown) the estimate drifts, and that's not a stall.
+            else if (sent != lastSent && Math.Abs(estimate - t0.Value) > PtpRebaseNs)
+            {
+                Log.Debug($"ptp sync: timeline moved {(estimate - t0.Value) / 1e6:F0} ms, re-anchoring");
+                t0 = estimate;
+                send = true;
+            }
+            else if (now >= nextPeriodic) send = true;
+            lastSent = sent;
+
+            if (send)
+            {
+                var packet = BuildPtpSync(first, sent, t0.Value + FramesToNs(sent), context.Latency, clockId);
+                first = false;
+                nextPeriodic = now + 1_000_000_000;
+                try { await _udp.SendAsync(packet, remote, ct); }
+                catch (OperationCanceledException) { break; }
+                catch (ObjectDisposedException) { break; }
+            }
+
+            try { await Task.Delay(50, ct); }
+            catch (OperationCanceledException) { break; }
+        }
+    }
+
+    private static long FramesToNs(long frames) => frames * 1_000_000_000 / RaopAudioContext.SampleRate;
+
+    /// <summary>The 28-byte type 0xD7 sync packet (layout from OwnTone and shairport-sync): RTP time
+    /// <paramref name="rtpNow"/> is due at network time <paramref name="networkTimeNs"/>; the second RTP field is that
+    /// plus the latency, as in the NTP packet and as iOS sends it.</summary>
+    public static byte[] BuildPtpSync(bool first, long rtpNow, long networkTimeNs, long latency, ulong clockId)
+    {
+        var packet = new byte[28];
+        packet[0] = (byte)(first ? 0x90 : 0x80);
+        packet[1] = 0xD7;
+        BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(2, 2), 0x0006);
+        BinaryPrimitives.WriteUInt32BigEndian(packet.AsSpan(4, 4), (uint)rtpNow);
+        BinaryPrimitives.WriteUInt64BigEndian(packet.AsSpan(8, 8), (ulong)networkTimeNs);
+        BinaryPrimitives.WriteUInt32BigEndian(packet.AsSpan(16, 4), (uint)(rtpNow + latency));
+        BinaryPrimitives.WriteUInt64BigEndian(packet.AsSpan(20, 8), clockId);
+        return packet;
     }
 
     public void Dispose()

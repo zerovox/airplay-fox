@@ -9,6 +9,15 @@ public sealed record AirplayDevice(string Name, string Host, int Port, IPAddress
     public bool IsAirPlay1 { get; init; }
     /// <summary>AirPlay 1 only: the speaker accepts RSA/AES-encrypted audio.</summary>
     public bool SupportsRsa { get; init; }
+    /// <summary>AirPlay 2: the speaker syncs to a PTP clock (feature bit 41). Some (Samsung) accept nothing else.</summary>
+    public bool SupportsPtp { get; init; }
+    /// <summary>PTP: the speaker wants SETPEERSX rather than SETPEERS (feature bit 52).</summary>
+    public bool SupportsSetPeersX { get; init; }
+    /// <summary>Made by Apple (HomePod, Apple TV, Mac): these also take NTP timing, the path this app was validated on.</summary>
+    public bool IsApple { get; init; }
+
+    /// <summary>Use our PTP clock: only for non-Apple speakers that advertise it, since Apple ones work with NTP.</summary>
+    public bool UsePtp => SupportsPtp && !IsApple;
 
     // Used as a stable dictionary key / tray menu identity.
     public string Id => $"{Name}|{Address}|{Port}";
@@ -26,6 +35,8 @@ public sealed class Discovery : IDisposable
     private readonly ServiceDiscovery _sd;
     private readonly Dictionary<string, AirplayDevice> _found = new();
     private readonly Dictionary<string, string[]> _txt = new(StringComparer.OrdinalIgnoreCase); // by instance name; guarded by _found
+    private readonly Dictionary<string, (string Target, ushort Port)> _srv = new(StringComparer.OrdinalIgnoreCase); // by instance name
+    private readonly Dictionary<string, IPAddress> _addresses = new(StringComparer.OrdinalIgnoreCase); // by host name
     private readonly System.Threading.Timer _requery;
 
     public event Action<AirplayDevice>? DeviceFound;
@@ -84,27 +95,48 @@ public sealed class Discovery : IDisposable
             if (changed) Log.Debug($"mdns TXT {name}: {string.Join(" ", strings)}");
         }
 
-        foreach (var srv in records.OfType<SRVRecord>())
+        // SRV, TXT and A records are remembered across messages: a router relaying mDNS between subnets (as some
+        // mesh and VLAN setups do) can send a speaker's address in a different message from its SRV record.
+        var touched = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        lock (_found)
         {
-            if (!srv.Name.ToString().TrimEnd('.').EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
-                continue;
+            foreach (var a in records.OfType<ARecord>())
+            {
+                var host = a.Name.ToString().TrimEnd('.');
+                _addresses[host] = a.Address;
+                foreach (var (instance, srv) in _srv)
+                    if (string.Equals(srv.Target, host, StringComparison.OrdinalIgnoreCase)) touched.Add(instance);
+            }
+            foreach (var srv in records.OfType<SRVRecord>())
+            {
+                var instance = srv.Name.ToString().TrimEnd('.');
+                if (!instance.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)) continue;
+                _srv[instance] = (srv.Target.ToString().TrimEnd('.'), srv.Port);
+                touched.Add(instance);
+            }
+            foreach (var txt in records.OfType<TXTRecord>())
+            {
+                var instance = txt.Name.ToString().TrimEnd('.');
+                if (_srv.ContainsKey(instance)) touched.Add(instance);
+            }
+        }
 
-            var addr = records
-                .OfType<ARecord>()
-                .FirstOrDefault(a => DomainName.Equals(a.Name, srv.Target))
-                ?.Address;
-            if (addr is null) continue;
-
-            var display = DisplayName(srv.Name.ToString());
+        foreach (var instance in touched)
+        {
             AirplayDevice device;
             lock (_found)
             {
+                var (target, port) = _srv[instance];
+                if (!_addresses.TryGetValue(target, out var addr)) continue;
                 // No TXT record yet: assume AirPlay 2. A later answer that includes it replaces this entry.
-                _txt.TryGetValue(srv.Name.ToString().TrimEnd('.'), out var strings);
-                device = new AirplayDevice(display, srv.Target.ToString().TrimEnd('.'), srv.Port, addr)
+                _txt.TryGetValue(instance, out var strings);
+                device = new AirplayDevice(DisplayName(instance), target, port, addr)
                 {
                     IsAirPlay1 = strings != null && AirPlay1.IsAirPlay1Only(strings),
                     SupportsRsa = strings != null && AirPlay1.SupportsRsa(strings),
+                    SupportsPtp = strings != null && Features.Has(strings, Features.SupportsPtp),
+                    SupportsSetPeersX = strings != null && Features.Has(strings, Features.SupportsSetPeersExtendedMessage),
+                    IsApple = strings != null && Features.IsAppleModel(strings),
                 };
                 _found[device.Id] = device;
             }
