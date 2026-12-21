@@ -17,7 +17,7 @@
     <RepositoryUrl>https://github.com/priteshkedar789/airplay-fox</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <PackageProjectUrl>https://github.com/priteshkedar789/airplay-fox</PackageProjectUrl>
-    <PackageTags>airplay;airplay2;homepod;wasapi;windows</PackageTags>
+    <PackageTags>airplay;airplay2;homepod;chromecast;googlecast;wasapi;windows</PackageTags>
   </PropertyGroup>
 
   <ItemGroup>

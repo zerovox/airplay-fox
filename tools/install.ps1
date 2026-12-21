@@ -47,7 +47,14 @@ if ($LASTEXITCODE -ne 0) { throw "build failed (exit code $LASTEXITCODE); nothin
 
 Stop-InstalledCopy
 New-Item -ItemType Directory -Force $dest | Out-Null
-Copy-Item (Join-Path $staging '*') $dest -Recurse -Force
+# Windows can hold the old exe for a moment after the process exits, so retry the copy briefly.
+for ($attempt = 1; ; $attempt++) {
+    try { Copy-Item (Join-Path $staging '*') $dest -Recurse -Force -ErrorAction Stop; break }
+    catch {
+        if ($attempt -ge 10) { throw "could not replace the installed files: $($_.Exception.Message)" }
+        Start-Sleep -Milliseconds 500
+    }
+}
 
 New-AppShortcut $menuLink
 if ($NoStartup) { if (Test-Path $startupLink) { Remove-Item $startupLink } }

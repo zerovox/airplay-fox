@@ -36,10 +36,18 @@ static class Program
         var dump = Arg("--dump");
 
         using var discovery = new Discovery();
-        AirplayDevice? device = null;
-        discovery.DeviceFound += d => { if (d.Name.Contains(name, StringComparison.OrdinalIgnoreCase)) device = d; };
+        // An exact name wins: a soundbar can appear as both "Name" (AirPlay) and "Name (Cast)".
+        AirplayDevice? exact = null, partial = null;
+        var seen = new HashSet<string>();
+        discovery.DeviceFound += d =>
+        {
+            lock (seen) if (seen.Add(d.Id)) Log.Debug($"found {d.Name} at {d.Address}:{d.Port}{(d.IsCast ? " (Cast)" : d.IsAirPlay1 ? " (AirPlay 1)" : "")}");
+            if (d.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) exact = d;
+            else if (d.Name.Contains(name, StringComparison.OrdinalIgnoreCase)) partial ??= d;
+        };
         discovery.Start();
-        for (var i = 0; i < 100 && device is null; i++) await Task.Delay(100);
+        for (var i = 0; i < 100 && exact is null; i++) await Task.Delay(100);
+        var device = exact ?? partial;
         if (device is null) { Log.Warn($"no speaker matching '{name}'"); return 1; }
 
         MemoryStream? recorded = dump != null ? new MemoryStream() : null;

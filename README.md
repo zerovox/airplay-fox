@@ -54,7 +54,7 @@ Get-FileHash .\AirplayFox-*.zip -Algorithm SHA256
 
 | Menu item | What it does |
 |---|---|
-| **Speakers** | Pick the speaker; click the ticked one to disconnect. |
+| **Speakers** | Pick the speaker, listed in an **AirPlay** and a **Google Cast** section; click the ticked one to disconnect. |
 | **Latency** | **Auto**, a preset, or **Custom…** (type seconds, e.g. `0.35`). Changing it reconnects so it applies immediately. |
 | **Speaker volume** | Sets the speaker's own volume (15–100 %). Keep Windows and YouTube at normal levels and use this to set loudness. |
 | **Mute this PC's speakers while streaming** | Off by default. On a few audio drivers muting the PC also silences the capture; if you get silence, turn it off. |
@@ -75,6 +75,7 @@ Latency is how long the speaker waits before playing, and it is also its safety 
 ## Troubleshooting: HomePod not listed, no sound, crackling
 
 - **No speaker listed** — PC and speaker must be on the same network, or on subnets your router relays mDNS between; set your network profile to *Private*; wait ~10 s for discovery.
+- **Cast speaker: "the speaker can't reach this PC"** — Cast devices fetch the audio from a small web server in the app, so they must be able to open a connection *to* the PC. A guest or IoT network, client isolation, or a router rule between the speaker's network and the PC's blocks that (AirPlay is unaffected, since the PC opens every connection). Allow TCP port 50080 (or your `CastStreamPort`) from the speaker's network to the PC, or put both on the same network.
 - **"audio SETUP failed: 400" after a ~32 s wait** — the speaker needs PTP timing; update to a version with PTP support.
 - **"…needs PTP timing, which uses UDP ports 319 and 320, but they can't be opened"** — another PTP program is using those ports; close it while streaming to a PTP speaker.
 - **Connected but silent** — make sure something is actually playing on the *default* Windows output device; turn off *Mute this PC's speakers*; check the speaker volume in the menu.
@@ -152,6 +153,7 @@ WASAPI loopback ─▶ RateConverter ─▶ PcmRing ─▶ PacketPump ─▶ RTP
 - **Pairing:** HomeKit *transient* pairing (SRP-6a, fixed PIN), then ChaCha20-Poly1305 on the control and event channels.
 - **Audio:** 16-bit stereo PCM at 44.1 kHz, **big-endian on the wire**, one 352-frame RTP packet every 7.98 ms, encrypted, with a retransmit buffer so lost packets can be resent.
 - **Timing:** NTP-style timing responses plus periodic sync packets; playout latency is negotiated per session.
+- **Chromecast / Google Cast:** `_googlecast._tcp` devices (Chromecast, Google Home/Nest speakers, TVs and soundbars with Cast built in) are listed in their own Google Cast section of the Speakers menu (and as "Name (Cast)" in the log and `--cli`). The app launches Google's Default Media Receiver over the Cast v2 protocol (TLS on port 8009) and loads a live, endless 44.1 kHz 16-bit WAV stream that the device pulls over HTTP from the PC on TCP port 50080 (set `CastStreamPort` in `%APPDATA%\AirplayFox\settings.json`; 0 = random), at a random path. The device does its own buffering, so the delay is a couple of seconds and the latency setting doesn't apply.
 - **PTP timing:** non-Apple AirPlay 2 speakers that advertise PTP (feature bit 41), such as Samsung soundbars, get a small built-in PTP master clock instead (unicast Announce, Sync, Follow_Up and Delay_Resp on UDP 319/320, laid out like OwnTone's libairptp), `timingProtocol: PTP` in the SETUP, a `SETPEERS` peer list and type 0xD7 sync packets. Those speakers accept an NTP session but then stall for ~32 s on the audio SETUP and answer 400. Apple speakers stay on NTP. Tried on a Samsung HW-Q990D only.
 - **AirPlay 1 speakers:** when the mDNS record shows no AirPlay 2 support, the app skips pairing and uses the original protocol: SDP `ANNOUNCE`, uncompressed ALAC frames, and RSA/AES encryption if the speaker offers it. Tried on a Triangle AIO Twin only.
 - **Keep-alive:** RTSP `/feedback` every 2 s and answering the speaker's event-channel messages — without both, the speaker drops the session after ~30–45 s.

@@ -8,11 +8,15 @@ All notable changes to this project are documented here. The format follows [Kee
 - AirPlay 1 support for speakers that don't do AirPlay 2, chosen automatically (tried on a Triangle AIO Twin).
 - `tools/install.ps1`: builds and installs the app for the current user and starts it at sign-in.
 - Runs on a newer .NET when .NET 8 isn't installed.
+- Chromecast and Google Cast support: Cast devices (Chromecast, Google/Nest speakers, Cast-enabled TVs and soundbars) appear in their own Google Cast section of the Speakers menu (AirPlay speakers have their own section too) and play a live WAV stream served by the app. Speakers fetch the audio on a fixed TCP port, 50080 by default (`CastStreamPort` in settings.json), so a firewall can allow just that. If a speaker can't reach the PC (e.g. a router blocking its network), the app stops and says so instead of retrying.
 - PTP timing for non-Apple AirPlay 2 speakers that need it, such as Samsung soundbars (tried on an HW-Q990D). Apple speakers keep NTP timing.
 - `--volume` option for the headless `--cli` mode.
 - The log now shows each speaker's mDNS record, the pairing replies, the speaker's event-channel messages and, for PTP speakers, its clock announcements.
 
 ### Fixed
+- Reconnecting follows a speaker that has changed address or port (e.g. after it restarts) instead of retrying the old one forever.
+- The Speakers menu no longer fills up with duplicates: a speaker keeps one entry when its address, port or name changes, and is removed when it says goodbye or has not answered for about 10 minutes.
+- AirPlay speaker names show spaces instead of DNS escapes (`TRIANGLE AIO TWIN_D291`, not `TRIANGLE\032AIO\032TWIN_D291`); the saved last speaker still matches.
 - Speakers whose address arrives in a separate mDNS message from their service record (common when a router relays mDNS between subnets) are now found reliably.
 - A failed pairing now says what the speaker answered instead of "The given key '2' was not present in the dictionary".
 

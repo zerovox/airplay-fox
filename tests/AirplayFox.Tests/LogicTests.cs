@@ -1,6 +1,7 @@
 using AirplayFox;
 using AirplayFox.Audio;
 using AirplayFox.Protocol;
+using Makaretu.Dns;
 using Xunit;
 
 public class RingTests
@@ -348,5 +349,222 @@ public class PtpTests
         var body = Plist.EncodeArray(["192.168.1.50", "192.168.1.215"]);
         var parsed = (Claunia.PropertyList.NSArray)Claunia.PropertyList.PropertyListParser.Parse(body);
         Assert.Equal(new[] { "192.168.1.50", "192.168.1.215" }, parsed.Select(o => o.ToString()!).ToArray());
+    }
+}
+
+public class CastTests
+{
+    [Fact]
+    public void Cast_message_round_trips_and_matches_protobuf_layout()
+    {
+        var m = new AirplayFox.Protocol.Cast.CastMessage("sender-0", "receiver-0", "urn:x-cast:com.google.cast.tp.connection", "{\"type\":\"CONNECT\"}");
+        var bytes = m.Encode();
+        Assert.Equal(new byte[] { 0x08, 0x00, 0x12, 8 }, bytes[..4]);          // protocol_version 0, source_id length 8
+        Assert.Equal(m, AirplayFox.Protocol.Cast.CastMessage.Decode(bytes));
+    }
+
+    [Fact]
+    public void Cast_message_decodes_long_payloads_and_skips_unknown_fields()
+    {
+        var payload = new string('x', 300);                                    // length needs a two-byte varint
+        var m = new AirplayFox.Protocol.Cast.CastMessage("a", "b", "ns", payload);
+        var withExtra = m.Encode().Concat(new byte[] { 0x38, 0x01 }).ToArray();  // unknown varint field 7
+        Assert.Equal(m, AirplayFox.Protocol.Cast.CastMessage.Decode(withExtra));
+        Assert.Throws<InvalidDataException>(() => AirplayFox.Protocol.Cast.CastMessage.Decode(m.Encode()[..^10]));
+    }
+
+    [Fact]
+    public void Wav_header_describes_endless_cd_audio()
+    {
+        var h = WavStreamServer.WavHeader();
+        Assert.Equal(44, h.Length);
+        Assert.Equal("RIFF", System.Text.Encoding.ASCII.GetString(h, 0, 4));
+        Assert.Equal("WAVEfmt ", System.Text.Encoding.ASCII.GetString(h, 8, 8));
+        Assert.Equal(1, BitConverter.ToInt16(h, 20));
+        Assert.Equal(2, BitConverter.ToInt16(h, 22));
+        Assert.Equal(44100, BitConverter.ToInt32(h, 24));
+        Assert.Equal(176400, BitConverter.ToInt32(h, 28));
+        Assert.Equal(16, BitConverter.ToInt16(h, 34));
+        Assert.Equal("data", System.Text.Encoding.ASCII.GetString(h, 36, 4));
+        Assert.Equal(uint.MaxValue, BitConverter.ToUInt32(h, 40));
+    }
+
+    [Theory]
+    [InlineData("GET /a.wav HTTP/1.1", "GET", "/a.wav")]
+    [InlineData("HEAD /a.wav?x=1 HTTP/1.0", "HEAD", "/a.wav")]
+    public void Request_line_parses(string line, string method, string path) =>
+        Assert.Equal((method, path), WavStreamServer.ParseRequestLine(line));
+
+    [Fact]
+    public void Bad_request_line_is_rejected() => Assert.Null(WavStreamServer.ParseRequestLine("GET /a.wav"));
+
+    [Fact]
+    public void Cast_names_come_from_fn_and_dns_escapes_are_undone()
+    {
+        Assert.Equal("Living Room speaker (Cast)", Discovery.CastName(["md=Google Nest Mini", "fn=Living Room speaker"]));
+        Assert.Null(Discovery.CastName(["md=Google Nest Mini"]));
+        Assert.Equal("TRIANGLE AIO TWIN_D291", Discovery.Unescape(@"TRIANGLE\032AIO\032TWIN_D291"));
+        Assert.Equal("Plain", Discovery.Unescape("Plain"));
+    }
+
+    [Fact]
+    public async Task Stream_server_serves_wav_on_its_path_only()
+    {
+        using var server = new WavStreamServer(0);
+        var url = server.UrlFor(System.Net.IPAddress.Loopback);
+        using var http = new HttpClient();
+        var missing = await http.GetAsync(url.Replace(".wav", "x.wav"));
+        Assert.Equal(System.Net.HttpStatusCode.NotFound, missing.StatusCode);
+
+        using var resp = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
+        Assert.Equal("audio/wav", resp.Content.Headers.ContentType?.MediaType);
+        await using var body = await resp.Content.ReadAsStreamAsync();
+        var header = new byte[44];
+        await body.ReadExactlyAsync(header);
+        Assert.Equal(WavStreamServer.WavHeader(), header);
+
+        var bigEndian = new byte[] { 0x12, 0x34, 0x56, 0x78 };
+        for (var i = 0; i < 50 && server.ClientCount == 0; i++) await Task.Delay(20);
+        server.WriteWire(bigEndian);
+        var audio = new byte[4];
+        await body.ReadExactlyAsync(audio).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(new byte[] { 0x34, 0x12, 0x78, 0x56 }, audio); // little-endian on the way out
+    }
+}
+
+public class CastPortTests
+{
+    [Fact]
+    public void Stream_server_uses_the_chosen_port()
+    {
+        var free = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        free.Start();
+        var port = ((System.Net.IPEndPoint)free.LocalEndpoint).Port;
+        free.Stop();
+        using var server = new WavStreamServer(port);
+        Assert.Equal(port, server.Port);
+        Assert.StartsWith($"http://192.168.1.2:{port}/", server.UrlFor(System.Net.IPAddress.Parse("192.168.1.2")));
+    }
+
+    [Fact]
+    public void Stream_server_falls_back_when_the_port_is_taken()
+    {
+        using var taken = new WavStreamServer(0);
+        using var server = new WavStreamServer(taken.Port);
+        Assert.NotEqual(taken.Port, server.Port);
+        Assert.NotEqual(0, server.Port);
+    }
+
+    [Fact]
+    public void Settings_default_to_a_fixed_cast_port() => Assert.Equal(50080, new Settings().CastStreamPort);
+}
+
+public class DiscoveryTests
+{
+    private const string Soundbar = "6C70CB3B8FF2@Soundbar._raop._tcp.local";
+    private const string Hub = "Google-Nest-Hub-39c5._googlecast._tcp.local";
+
+    private readonly Discovery _discovery = new();
+    private readonly List<string> _lost = new();
+
+    public DiscoveryTests() => _discovery.DeviceLost += _lost.Add;
+
+    private void Announce(string instance, string address, ushort port, params string[] txt) => _discovery.Handle(
+    [
+        new SRVRecord { Name = instance, Target = "host.local", Port = port },
+        new TXTRecord { Name = instance, Strings = txt.ToList() },
+        new ARecord { Name = "host.local", Address = System.Net.IPAddress.Parse(address) },
+    ]);
+
+    private void Goodbye(string instance) => _discovery.Handle(
+    [
+        new SRVRecord { Name = instance, Target = "host.local", Port = 1, TTL = TimeSpan.Zero },
+        new TXTRecord { Name = instance, Strings = [""], TTL = TimeSpan.Zero },
+    ]);
+
+    [Fact]
+    public void Speaker_that_changes_address_and_port_stays_one_entry()
+    {
+        Announce(Soundbar, "192.168.2.144", 36461, "am=HW-Q990D");
+        Announce(Soundbar, "192.168.2.150", 33035, "am=HW-Q990D");
+        var d = Assert.Single(_discovery.Devices);
+        Assert.Equal(33035, d.Port);
+        Assert.Equal("192.168.2.150", d.Address.ToString());
+        Assert.Empty(_lost);
+    }
+
+    [Fact]
+    public void Cast_device_that_changes_instance_and_friendly_name_stays_one_entry()
+    {
+        Announce(Hub, "192.168.2.233", 8009, "id=39c5", "fn=Kitchen");
+        Announce(Hub.Replace("39c5.", "39c5-1."), "192.168.2.233", 8009, "id=39c5", "fn=Kitchen display");
+        Assert.Equal("Kitchen display (Cast)", Assert.Single(_discovery.Devices).Name);
+
+        Goodbye(Hub); // still announced under the other name
+        Assert.Single(_discovery.Devices);
+        Assert.Empty(_lost);
+    }
+
+    [Fact]
+    public void Different_speakers_with_the_same_name_stay_separate()
+    {
+        Announce(Soundbar, "192.168.2.144", 7000);
+        Announce(Soundbar.Replace("6C70", "AAAA"), "192.168.2.144", 7000);
+        Announce("Q990D-9552._googlecast._tcp.local", "192.168.2.144", 8009, "id=9552", "fn=Soundbar");
+        Assert.Equal(3, _discovery.Devices.Count);
+    }
+
+    [Fact]
+    public void Goodbye_removes_the_speaker_until_it_returns()
+    {
+        Announce(Soundbar, "192.168.2.144", 7000);
+        Goodbye(Soundbar);
+        Assert.Empty(_discovery.Devices);
+        Assert.Single(_lost);
+        Announce(Soundbar, "192.168.2.144", 7000);
+        Assert.Single(_discovery.Devices);
+    }
+
+    [Fact]
+    public void Speaker_that_stops_answering_is_dropped()
+    {
+        Announce(Soundbar, "192.168.2.144", 7000);
+        for (var i = 0; i < Discovery.MissedQueriesUntilGone; i++) _discovery.DropSilent();
+        Assert.Single(_discovery.Devices);
+        // Just being listed in an answer counts as still being there.
+        _discovery.Handle([new PTRRecord { Name = "_raop._tcp.local", DomainName = Soundbar }]);
+        for (var i = 0; i < Discovery.MissedQueriesUntilGone; i++) _discovery.DropSilent();
+        Assert.Single(_discovery.Devices);
+        _discovery.DropSilent();
+        Assert.Empty(_discovery.Devices);
+        Assert.Single(_lost);
+    }
+}
+
+public class ReconnectTests
+{
+    [Fact]
+    public async Task Reconnecting_follows_the_speaker_to_its_new_port()
+    {
+        var speaker = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        speaker.Start();
+        var closed = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        closed.Start();
+        var oldPort = ((System.Net.IPEndPoint)closed.LocalEndpoint).Port;
+        closed.Stop();
+
+        var before = new AirplayDevice("Speaker", "s.local", oldPort, System.Net.IPAddress.Loopback) { Id = "airplay:1" };
+        var after = before with { Port = ((System.Net.IPEndPoint)speaker.LocalEndpoint).Port };
+        var lookups = 0;
+        using var supervisor = new Supervisor(new Settings { FixedLatencyMs = 100 })
+        {
+            // Not seen at first, then found at the new port.
+            Locate = id => id == "airplay:1" && ++lookups > 1 ? after : null,
+        };
+        supervisor.Start(before);
+
+        using (await speaker.AcceptTcpClientAsync().WaitAsync(TimeSpan.FromSeconds(15)))
+            Assert.Equal(after, supervisor.Device);
+        speaker.Stop();
     }
 }

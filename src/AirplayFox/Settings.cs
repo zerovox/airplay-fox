@@ -13,6 +13,9 @@ public sealed class Settings
     /// <summary>Mute this PC's own speakers while streaming (avoids hearing the delayed echo). Off by default:
     /// on some audio drivers muting also silences the loopback tap.</summary>
     public bool MuteLocal { get; set; }
+    /// <summary>TCP port Cast devices fetch the audio from (they connect to this PC on it); fixed so a firewall or
+    /// router can allow just this port. 0 = a random free port each time.</summary>
+    public int CastStreamPort { get; set; } = Audio.WavStreamServer.DefaultPort;
     /// <summary>Test/CLI override: use exactly this receiver latency instead of the preset.</summary>
     [System.Text.Json.Serialization.JsonIgnore] public int? FixedLatencyMs { get; set; }
 

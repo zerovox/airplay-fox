@@ -21,14 +21,24 @@ public sealed class TrayApp : ApplicationContext
         LocalMute.Restore(); // a previous crash must not leave the PC muted
         (_foxColor, _foxGrey) = LoadIcons();
 
-        _supervisor = new Supervisor(_settings);
+        _supervisor = new Supervisor(_settings) { Locate = _discovery.Find };
         _supervisor.Changed += () => _ui.Post(_ => Refresh(), null);
 
         _tray = new NotifyIcon { Icon = _foxGrey, Text = "AirplayFox - looking for speakers", ContextMenuStrip = _menu, Visible = true };
+        _supervisor.Changed += () =>
+        {
+            // A stop with a reason (e.g. a Cast speaker that can't reach this PC) is worth a notification.
+            if (_supervisor.State == LinkState.Idle && !string.IsNullOrEmpty(_supervisor.Detail))
+            {
+                var why = _supervisor.Detail;
+                _ui.Post(_ => _tray.ShowBalloonTip(8000, "AirplayFox stopped", why, ToolTipIcon.Warning), null);
+            }
+        };
         _menu.Opening += (_, _) => BuildMenu();
         _tray.DoubleClick += (_, _) => { if (_supervisor.State != LinkState.Idle) _supervisor.Stop(); else ConnectLast(); };
 
         _discovery.DeviceFound += d => _ui.Post(_ => _devices[d.Id] = d, null);
+        _discovery.DeviceLost += id => _ui.Post(_ => _devices.Remove(id), null);
         _discovery.Start();
         BuildMenu();
     }
@@ -63,7 +73,9 @@ public sealed class TrayApp : ApplicationContext
 
     private void ConnectLast()
     {
-        var d = _devices.Values.FirstOrDefault(x => x.Name == _settings.LastDevice) ?? _devices.Values.FirstOrDefault();
+        // Older versions saved AirPlay names with DNS escapes (TRIANGLE\032AIO...), so compare unescaped too.
+        var last = _settings.LastDevice is { } n ? Discovery.Unescape(n) : null;
+        var d = _devices.Values.FirstOrDefault(x => x.Name == last) ?? _devices.Values.FirstOrDefault();
         if (d != null) Connect(d);
     }
 
@@ -81,31 +93,45 @@ public sealed class TrayApp : ApplicationContext
         var text = s switch
         {
             LinkState.Idle => "AirplayFox - not connected",
-            LinkState.Streaming => $"AirplayFox - {_supervisor.Device?.Name}, {_supervisor.CurrentLatencyMs} ms",
+            LinkState.Streaming => $"AirplayFox - {_supervisor.Device?.Name}{LatencyNote(", ")}",
             _ => $"AirplayFox - {s.ToString().ToLowerInvariant()}...",
         };
         _tray.Text = text.Length > 63 ? text[..63] : text; // NotifyIcon limit
     }
+
+    /// <summary>The latency in use, or nothing for Cast devices, which choose their own buffering.</summary>
+    private string LatencyNote(string before, string after = "") =>
+        _supervisor.Device?.IsCast == true ? "" : $"{before}{_supervisor.CurrentLatencyMs} ms{after}";
 
     private void BuildMenu()
     {
         _menu.Items.Clear();
         var status = _supervisor.State switch
         {
-            LinkState.Idle => "Not connected",
+            LinkState.Idle => string.IsNullOrEmpty(_supervisor.Detail) ? "Not connected" : $"Stopped: {_supervisor.Detail}",
             LinkState.Tuning => "Measuring network...",
             LinkState.Connecting => $"Connecting to {_supervisor.Device?.Name}...",
             LinkState.Reconnecting => $"Reconnecting ({_supervisor.Detail})",
-            _ => $"Streaming to {_supervisor.Device?.Name} ({_supervisor.CurrentLatencyMs} ms)",
+            _ => $"Streaming to {_supervisor.Device?.Name}{LatencyNote(" (", ")")}",
         };
         _menu.Items.Add(new ToolStripMenuItem(status) { Enabled = false });
         _menu.Items.Add(new ToolStripSeparator());
 
+        // One section per protocol, each under a greyed heading. Cast names drop their "(Cast)" tag here since the
+        // heading says it; the full name stays the device's identity (saved as the last speaker).
         var speakers = new ToolStripMenuItem("Speakers");
-        foreach (var d in _devices.Values.OrderBy(x => x.Name))
+        foreach (var (heading, cast) in new[] { ("AirPlay", false), (_settings.CastStreamPort > 0 ? $"Google Cast (stream port {_settings.CastStreamPort})" : "Google Cast", true) })
         {
-            var current = _supervisor.Device?.Id == d.Id;
-            speakers.DropDownItems.Add(new ToolStripMenuItem(d.Name, null, (_, _) => { if (current) _supervisor.Stop(); else Connect(d); }) { Checked = current });
+            var group = _devices.Values.Where(x => x.IsCast == cast).OrderBy(x => x.Name, StringComparer.CurrentCultureIgnoreCase).ToList();
+            if (group.Count == 0) continue;
+            if (speakers.DropDownItems.Count > 0) speakers.DropDownItems.Add(new ToolStripSeparator());
+            speakers.DropDownItems.Add(new ToolStripMenuItem(heading) { Enabled = false });
+            foreach (var d in group)
+            {
+                var current = _supervisor.Device?.Id == d.Id;
+                var label = cast && d.Name.EndsWith(Discovery.CastTag, StringComparison.Ordinal) ? d.Name[..^Discovery.CastTag.Length] : d.Name;
+                speakers.DropDownItems.Add(new ToolStripMenuItem(label, null, (_, _) => { if (current) _supervisor.Stop(); else Connect(d); }) { Checked = current });
+            }
         }
         if (speakers.DropDownItems.Count == 0) speakers.DropDownItems.Add(new ToolStripMenuItem("Searching...") { Enabled = false });
         _menu.Items.Add(speakers);
@@ -113,7 +139,7 @@ public sealed class TrayApp : ApplicationContext
         if (_supervisor.State != LinkState.Idle)
             _menu.Items.Add(new ToolStripMenuItem("Disconnect", null, (_, _) => _supervisor.Stop()));
 
-        var latency = new ToolStripMenuItem("Latency");
+        var latency = new ToolStripMenuItem("Latency (AirPlay)");
         var chosen = _settings.LatencySeconds;
         bool Is(double? v) => chosen is null ? v is null : v is not null && Math.Abs(chosen.Value - v.Value) < 0.0005;
         latency.DropDownItems.Add(new ToolStripMenuItem("Auto (measure at connect)", null, (_, _) => SetLatency(null)) { Checked = chosen is null });
